@@ -4,10 +4,16 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node --import tsx index.js",
+    "test": "node --import tsx --test test/plannerCommand.test.js test/progressStreamer.test.ts test/figmaUrl.test.ts test/figmaIntegration.test.ts"
   },
   "dependencies": {
     "discord.js": "^14.x.x",
-    "dotenv": "^17.x.x"
+    "dotenv": "^17.x.x",
+    "tsx": "^4.19.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.0",
+    "@types/node": "^20.0.0"
   }
 }
