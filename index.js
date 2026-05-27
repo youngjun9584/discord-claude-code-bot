@@ -13,8 +13,6 @@ import {
 import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
-import https from 'https';
-import http from 'http';
 import { fileURLToPath } from 'url';
 import { parsePlannerCommand } from './lib/plannerCommand.js';
 import { extractFigmaUrls } from './lib/figmaUrl.js';
@@ -23,6 +21,8 @@ import {
   setupFigmaMcpConfig,
   FIGMA_API_KEY_MISSING_NOTICE,
 } from './lib/figmaIntegration.js';
+import { processAttachments } from './lib/attachments.js';
+import { extractTablesFromImages } from './lib/imageTableOcr.js';
 
 const BOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FIGMA_MCP_DIR = path.join(BOT_DIR, '.bot-mcp');
@@ -122,37 +122,18 @@ function getProjectDirs(codeDir) {
   }
 }
 
-function downloadFile(url, destPath) {
-  return new Promise((resolve, reject) => {
-    const proto = url.startsWith('https') ? https : http;
-    const file = fs.createWriteStream(destPath);
-    proto.get(url, (res) => {
-      res.pipe(file);
-      file.on('finish', () => file.close(resolve));
-      file.on('error', reject);
-    }).on('error', (err) => {
-      fs.unlink(destPath, () => {});
-      reject(err);
-    });
-  });
-}
-
-async function processAttachments(attachments, workDir) {
-  if (!attachments.size) return '';
-  const attachDir = path.join(workDir, '_attachments');
-  fs.mkdirSync(attachDir, { recursive: true });
-  const lines = ['\n\n---\n첨부 파일 (아래 경로를 Read 도구로 확인하세요):'];
-  for (const [, att] of attachments) {
-    const safeName = att.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const destPath = path.join(attachDir, safeName);
-    try {
-      await downloadFile(att.url, destPath);
-      lines.push(`- ${destPath}`);
-    } catch {
-      lines.push(`- (다운로드 실패: ${att.name})`);
-    }
+/**
+ * 메시지의 attachments(Discord Collection)를 lib/attachments.ts 모듈로 처리.
+ * 반환: { promptNote, saved, failed } — 호출자가 thread에 실패 알림 가능.
+ */
+async function handleMessageAttachments(message, projectDir) {
+  if (!message?.attachments?.size) return { promptNote: '', saved: [], failed: [] };
+  const items = [];
+  for (const [, att] of message.attachments) {
+    items.push({ name: att.name, url: att.url, contentType: att.contentType, size: att.size });
   }
-  return lines.join('\n');
+  const destDir = path.join(projectDir, '_attachments');
+  return processAttachments({ attachments: items, destDir });
 }
 
 // ─── Claude Code 실행 ────────────────────────────────────────────────────────
@@ -475,10 +456,36 @@ async function executeInProject(prompt, projectDir, targetMessage, isDM, model, 
     const threadInfo = botThreads.get(threadId) || {};
     const sessionId = threadInfo.sessionId || null;
 
-    // 파일 첨부 처리
-    let attachNote = '';
-    if (targetMessage.attachments?.size > 0) {
-      try { attachNote = await processAttachments(targetMessage.attachments, projectDir); } catch {}
+    // 파일 첨부 처리 — 다운로드 실패는 무음으로 삼키지 않고 사용자에게 알린다.
+    const attach = await handleMessageAttachments(targetMessage, projectDir).catch((err) => {
+      console.error('첨부 처리 실패:', err);
+      return { promptNote: '', saved: [], failed: [] };
+    });
+    if (attach.saved.length > 0) {
+      const imgCount = attach.saved.filter((s) => s.isImage).length;
+      const otherCount = attach.saved.length - imgCount;
+      const parts = [];
+      if (imgCount) parts.push(`이미지 ${imgCount}개`);
+      if (otherCount) parts.push(`파일 ${otherCount}개`);
+      await thread.send(`📎 ${parts.join(', ')} 첨부 확인 — Claude가 읽고 분석합니다.`).catch(() => {});
+      await targetMessage.react('📎').catch(() => {});
+    }
+    if (attach.failed.length > 0) {
+      const failedList = attach.failed.map((f) => `• ${f.originalName} (${f.reason})`).join('\n');
+      await thread.send(`⚠️ 첨부 다운로드 실패:\n${failedList}`).catch(() => {});
+    }
+
+    // 이미지에서 표 OCR 추출 — ANTHROPIC_API_KEY 없으면 조용히 skip
+    const savedImages = attach.saved.filter((s) => s.isImage);
+    if (savedImages.length > 0) {
+      const ocrResults = await extractTablesFromImages(
+        savedImages.map((s) => s.destPath),
+      ).catch(() => []);
+      for (const { imagePath, table } of ocrResults) {
+        const orig = savedImages.find((s) => s.destPath === imagePath)?.originalName || imagePath;
+        const header = `📊 **표 OCR 추출** (${orig}):`;
+        await thread.send(`${header}\n${table}`).catch(() => {});
+      }
     }
 
     // 채널 시스템 프롬프트 적용
@@ -489,7 +496,8 @@ async function executeInProject(prompt, projectDir, targetMessage, isDM, model, 
     const figma = prepareFigmaContext(prompt, userId);
     if (figma.notice) await thread.send(figma.notice).catch(() => {});
 
-    const fullPrompt = sysPrompt + prompt + figma.addon + attachNote;
+    // 첨부 안내를 사용자 프롬프트 **앞에** 두어 Claude가 요청을 읽기 전에 이미지 존재를 인지하게 함.
+    const fullPrompt = sysPrompt + figma.addon + attach.promptNote + prompt;
 
     const onProgress = async ({ text, toolUses }) => {
       const now = Date.now();
@@ -646,10 +654,36 @@ async function executePlanner(prompt, projectDir, targetMessage, model, existing
     const threadInfo = botThreads.get(threadId) || {};
     const sessionId = threadInfo.sessionId || null;
 
-    // 첨부
-    let attachNote = '';
-    if (targetMessage.attachments?.size > 0) {
-      try { attachNote = await processAttachments(targetMessage.attachments, projectDir); } catch {}
+    // 첨부 — 다운로드 실패는 사용자에게 알린다.
+    const attach = await handleMessageAttachments(targetMessage, projectDir).catch((err) => {
+      console.error('첨부 처리 실패:', err);
+      return { promptNote: '', saved: [], failed: [] };
+    });
+    if (attach.saved.length > 0) {
+      const imgCount = attach.saved.filter((s) => s.isImage).length;
+      const otherCount = attach.saved.length - imgCount;
+      const parts = [];
+      if (imgCount) parts.push(`이미지 ${imgCount}개`);
+      if (otherCount) parts.push(`파일 ${otherCount}개`);
+      await thread.send(`📎 ${parts.join(', ')} 첨부 확인 — 기획에 반영합니다.`).catch(() => {});
+      await targetMessage.react('📎').catch(() => {});
+    }
+    if (attach.failed.length > 0) {
+      const failedList = attach.failed.map((f) => `• ${f.originalName} (${f.reason})`).join('\n');
+      await thread.send(`⚠️ 첨부 다운로드 실패:\n${failedList}`).catch(() => {});
+    }
+
+    // 이미지에서 표 OCR 추출 — ANTHROPIC_API_KEY 없으면 조용히 skip
+    const savedImages = attach.saved.filter((s) => s.isImage);
+    if (savedImages.length > 0) {
+      const ocrResults = await extractTablesFromImages(
+        savedImages.map((s) => s.destPath),
+      ).catch(() => []);
+      for (const { imagePath, table } of ocrResults) {
+        const orig = savedImages.find((s) => s.destPath === imagePath)?.originalName || imagePath;
+        const header = `📊 **표 OCR 추출** (${orig}):`;
+        await thread.send(`${header}\n${table}`).catch(() => {});
+      }
     }
 
     // 프롬프트 조립: 첫 진입엔 풀 PLANNER_SYSTEM_PROMPT, 멀티턴 수정 요청엔 짧은 reminder만.
@@ -661,7 +695,8 @@ async function executePlanner(prompt, projectDir, targetMessage, model, existing
     const figma = prepareFigmaContext(prompt, userId);
     if (figma.notice) await thread.send(figma.notice).catch(() => {});
 
-    const fullPrompt = plannerHeader + channelSysPrompt + prompt + figma.addon + attachNote;
+    // 첨부 안내를 사용자 프롬프트 **앞에** 두어 Claude가 계획을 짜기 전에 이미지를 먼저 보도록 함.
+    const fullPrompt = plannerHeader + channelSysPrompt + figma.addon + attach.promptNote + prompt;
 
     const onPlannerProgress = async ({ text, toolUses }) => {
       const now = Date.now();
