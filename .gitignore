@@ -9,6 +9,9 @@ node_modules/
 # Local Claude workspaces (nested repos, build artifacts, huge trees)
 workspace/
 
+# Generated MCP configs containing API keys
+.bot-mcp/
+
 # OS / IDE
 .DS_Store
 Thumbs.db

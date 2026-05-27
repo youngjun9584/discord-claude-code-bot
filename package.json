@@ -4,10 +4,17 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node --import tsx index.js",
+    "test": "node --import tsx --test test/plannerCommand.test.js test/progressStreamer.test.ts test/figmaUrl.test.ts test/figmaIntegration.test.ts test/attachments.test.ts test/imageTableOcr.test.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^0.98.0",
     "discord.js": "^14.x.x",
-    "dotenv": "^17.x.x"
+    "dotenv": "^17.x.x",
+    "tsx": "^4.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.5.0"
   }
 }
