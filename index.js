@@ -23,6 +23,20 @@ const CHANNEL_DIRS = {
 // 동시 실행 방지 (사용자별)
 const running = new Set();
 
+// 프로젝트 선택 대기 중인 사용자
+const pendingSelections = new Map(); // userId → { resolve, reject, timeoutId }
+
+function getProjectDirs(baseDir) {
+  try {
+    return fs.readdirSync(baseDir, { withFileTypes: true })
+      .filter(d => d.isDirectory() && !d.name.startsWith('.'))
+      .map(d => d.name)
+      .sort();
+  } catch (e) {
+    return [];
+  }
+}
+
 /**
  * Claude Code CLI를 실행하고 stream-json 출력을 파싱
  */
@@ -131,6 +145,51 @@ function runClaudeCode(prompt, cwd, onProgress) {
     });
   }
 
+
+/**
+ * Discord 첨부파일 중 이미지만 골라 임시 폴더로 다운로드.
+ * Claude Code CLI가 Read 도구로 읽을 수 있도록 로컬 절대 경로를 반환.
+ */
+async function downloadImageAttachments(message, baseDir) {
+  const images = [...message.attachments.values()].filter((a) => {
+    const ct = (a.contentType || '').toLowerCase();
+    if (ct.startsWith('image/')) return true;
+    return /\.(png|jpe?g|gif|webp|bmp)$/i.test(a.name || '');
+  });
+
+  if (images.length === 0) {
+    return { paths: [], cleanup: async () => {} };
+  }
+
+  const attachDir = path.join(baseDir, '.bot-attachments', message.id);
+  fs.mkdirSync(attachDir, { recursive: true });
+
+  const paths = [];
+  for (const att of images) {
+    const rawName = att.name || `image-${att.id}.png`;
+    const safeName = rawName.replace(/[^\w.\-]/g, '_');
+    const filepath = path.join(attachDir, safeName);
+
+    const res = await fetch(att.url);
+    if (!res.ok) {
+      throw new Error(`첨부 다운로드 실패 (${rawName}): HTTP ${res.status}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    fs.writeFileSync(filepath, buf);
+    paths.push(filepath);
+  }
+
+  return {
+    paths,
+    cleanup: async () => {
+      try {
+        fs.rmSync(attachDir, { recursive: true, force: true });
+      } catch (e) {
+        console.error('첨부 정리 실패:', e.message);
+      }
+    },
+  };
+}
 
 // 봇 시작 후 누적 통계
 const stats = {
@@ -281,40 +340,85 @@ client.on(Events.MessageCreate, async (message) => {
 
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot) return;
-  if (!message.content.trim()) return;
+
+  const hasAttachments = message.attachments.size > 0;
+  if (!message.content.trim() && !hasAttachments) return;
 
   const isMentioned = message.mentions.users.has(client.user.id);
   const isDM = !message.guild;
   if (!isMentioned && !isDM) return;
 
   const userId = message.author.id;
+
+  // 프로젝트 선택 대기 중인 경우 — 번호 입력 처리
+  if (pendingSelections.has(userId)) {
+    const pending = pendingSelections.get(userId);
+    const raw = message.content.replace(/<@!?\d+>/g, '').trim();
+    const num = parseInt(raw, 10);
+    const projects = getProjectDirs(CHANNEL_DIRS['코딩']);
+    if (!isNaN(num) && num >= 1 && num <= projects.length) {
+      clearTimeout(pending.timeoutId);
+      pendingSelections.delete(userId);
+      pending.resolve(projects[num - 1]);
+    } else {
+      await message.reply(`1~${projects.length} 사이의 번호를 입력해주세요.`);
+    }
+    return;
+  }
+
   if (running.has(userId)) {
     await message.reply('⏳ 이전 작업 처리 중입니다. 잠시 후 다시 시도해주세요.');
     return;
   }
 
-  const prompt = message.content.replace(/<@!?\d+>/g, '').trim();
-  if (!prompt) {
+  const userPrompt = message.content.replace(/<@!?\d+>/g, '').trim();
+  if (!userPrompt && !hasAttachments) {
     await message.reply('💬 무엇을 도와드릴까요?');
     return;
   }
 
   // 사용량 조회 명령어는 위 핸들러가 처리 — Claude 실행 스킵
-  const lowered = prompt.toLowerCase();
+  const lowered = userPrompt.toLowerCase();
   if (lowered === 'usage' || lowered === '사용량' || lowered === '/usage') {
     return;
   }
 
   // 채널명으로 작업 디렉토리 결정
   const channelName = message.channel.name || 'default';
-  const cwd = CHANNEL_DIRS[channelName] || process.env.WORK_DIR;
+  let cwd = CHANNEL_DIRS[channelName] || process.env.WORK_DIR;
+
+  // 코딩 채널이면 프로젝트 선택 먼저
+  if (channelName === '코딩') {
+    const projects = getProjectDirs(cwd);
+    if (projects.length > 0) {
+      const list = projects.map((p, i) => `**${i + 1}.** ${p}`).join('\n');
+      await message.reply(`📂 **어떤 프로젝트에서 작업할까요?**\n${list}\n\n번호를 입력해주세요. (60초 내)`);
+
+      try {
+        const selectedName = await new Promise((resolve, reject) => {
+          const timeoutId = setTimeout(() => {
+            pendingSelections.delete(userId);
+            reject(new Error('프로젝트 선택 시간 초과 (60초)'));
+          }, 60000);
+          pendingSelections.set(userId, { resolve, reject, timeoutId });
+        });
+        cwd = path.join(CHANNEL_DIRS['코딩'], selectedName);
+      } catch (err) {
+        await message.reply(`⏰ ${err.message}`);
+        return;
+      }
+    }
+  }
+
+  // 스레드 제목용 텍스트 (이미지만 있을 땐 placeholder)
+  const threadTitle = (userPrompt || `[이미지 ${message.attachments.size}장]`).slice(0, 80);
 
   // 스레드 만들기 (DM에서는 스킵)
   let thread = message.channel;
   if (!isDM && message.channel.type === 0) {
     try {
       thread = await message.startThread({
-        name: prompt.slice(0, 80),
+        name: threadTitle,
         autoArchiveDuration: 1440, // 24시간
       });
     } catch (e) {
@@ -328,8 +432,24 @@ client.on(Events.MessageCreate, async (message) => {
   const startTime = Date.now();
   let progressMsg = await thread.send('🤔 작업 시작...');
   let lastUpdate = 0;
+  let cleanupAttachments = async () => {};
 
   try {
+    // 이미지 첨부 다운로드 → Claude가 Read 도구로 읽을 수 있게 경로 전달
+    const { paths: imagePaths, cleanup } = await downloadImageAttachments(message, cwd);
+    cleanupAttachments = cleanup;
+
+    let prompt = userPrompt;
+    if (imagePaths.length > 0) {
+      const list = imagePaths.map((p) => `- ${p}`).join('\n');
+      if (userPrompt) {
+        prompt = `사용자가 다음 이미지를 첨부했습니다. 필요하면 Read 도구로 열어 확인하세요:\n${list}\n\n사용자 메시지:\n${userPrompt}`;
+      } else {
+        prompt = `사용자가 다음 이미지만 첨부했습니다 (텍스트 메시지 없음). Read 도구로 열어 내용을 확인한 뒤 적절히 응답하세요:\n${list}`;
+      }
+      await progressMsg.edit(`🖼 이미지 ${imagePaths.length}장 수신 완료, 작업 시작...`).catch(() => {});
+    }
+
     const result = await runClaudeCode(prompt, cwd, async ({ text, toolUses }) => {
       const now = Date.now();
       if (now - lastUpdate < 2000) return; // 2초마다 업데이트
@@ -371,6 +491,7 @@ client.on(Events.MessageCreate, async (message) => {
     try {
       await message.reactions.cache.get('👀')?.users.remove(client.user.id);
     } catch (e) {}
+    await cleanupAttachments();
     running.delete(userId);
   }
 });
